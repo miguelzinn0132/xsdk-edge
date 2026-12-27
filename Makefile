@@ -28,7 +28,7 @@ SDK_SOURCES := src/start.c src/log.c src/sbrk.c src/memalign.c src/thread.c src/
 	src/gpu_setup.c src/gpu_resolve.c src/gpu_draw.c src/gpu_constants.c src/gpu_tiles.c src/display.c src/shader.c \
 	src/microcode.c src/texture.c src/texture_layout.c src/tiled.c src/present.c src/splash.c src/copy.c src/socket.c \
 	src/netdb.c src/net.c src/launch.c src/libgen.c src/xam.c src/save.c src/system_ui.c src/semaphore.c src/mman.c \
-	src/jit.c src/system.c src/terminate.c src/text.c src/audio.c src/fnmatch.c src/exfat.c src/exfat_format.c
+	src/jit.c src/system.c src/terminate.c src/text.c src/audio.c src/fnmatch.c src/exfat.c src/exfat_format.c src/swap.c
 # xost's compiler, in the SDK for titles and built for the PC as libxsc.so for the shader tools.
 XSC_SOURCES := src/xsc_memory.c src/xsc_spirv.c src/xsc_resolve.c src/xsc_unroll.c src/xsc_encode.c src/xsc_container.c \
 	src/xsc_program.c src/xsc_optimize.c src/xsc_lower.c src/xsc_lower_block.c src/xsc_lower_matrix.c \
@@ -84,13 +84,15 @@ PROBES := probe_spin probe_print probe_cp probe_ring probe_interrupt probe_expor
 	probe_display probe_guide probe_resolve probe_triangle probe_vblank probe_720p probe_constants probe_mip_tail \
 	probe_draw_after_resolve probe_pixel_rate probe_unroll probe_hiz probe_net probe_texel_rate probe_draw_cost \
 	probe_gpu_draw_cost probe_fault probe_depth_export probe_queries probe_occlusion probe_objects probe_exec probe_query_memory \
-	probe_audio probe_byterev probe_exfat_seam probe_exfat_write probe_mass_speed probe_dump_launch probe_hdd_security probe_storage_state probe_xam_exports probe_signin probe_profile_create
+	probe_audio probe_byterev probe_exfat_seam probe_exfat_write probe_mass_speed probe_dump_launch probe_hdd_security probe_storage_state probe_xam_exports probe_signin probe_profile_create probe_page_swap probe_screenshot
 # vulkan4xenon milestone 28's tries at the sample counts, a probe_occlusion_<try>.xex each, in the order to run them
 # (results/2026-10-16-vulkan4xenon-milestone-28/builds.sh); outside all.
 OCCLUSION_TRIES := registers viz_query reset reset_copy reset_event flush resolve no_counters group_all group_clock \
 	group_shader_unit group_backend group_surface group_copy group_raster group_shader_state
 # Milestone 40's probe, with its faulting instructions and the bar scene it presents while one faults.
 PROBE_FAULT_OBJECTS := $(BUILD)/tests/probe_fault.o $(BUILD)/tests/probe_fault_sites.o $(BUILD)/tests/bar_scene.o
+# The screenshot probe presents the bar scene while the user takes one.
+PROBE_SCREENSHOT_OBJECTS := $(BUILD)/tests/probe_screenshot.o $(BUILD)/tests/bar_scene.o
 # The probe of byte-reversed accesses, with its kernels in assembly.
 PROBE_BYTEREV_OBJECTS := $(BUILD)/tests/probe_byterev.o $(BUILD)/tests/probe_byterev_kernels.o
 # GCC's -O2 for PowerPC, which unrolls small loops only (gcc:common/config/rs6000/rs6000-common.cc:39-46).
@@ -188,6 +190,9 @@ $(BUILD)/probe_unroll.elf: $(BUILD)/tests/probe_unroll.o $(UNROLL_LOOPS_OBJECTS)
 
 $(BUILD)/probe_fault.elf: $(PROBE_FAULT_OBJECTS) $(BUILD)/libxsdk.a src/xsdk.ld
 	$(CC) $(LDFLAGS) -o $@ $(PROBE_FAULT_OBJECTS) $(LIBS)
+
+$(BUILD)/probe_screenshot.elf: $(PROBE_SCREENSHOT_OBJECTS) $(BUILD)/libxsdk.a src/xsdk.ld
+	$(CC) $(LDFLAGS) -o $@ $(PROBE_SCREENSHOT_OBJECTS) $(LIBS)
 
 $(BUILD)/probe_byterev.elf: $(PROBE_BYTEREV_OBJECTS) $(BUILD)/libxsdk.a src/xsdk.ld
 	$(CC) $(LDFLAGS) -o $@ $(PROBE_BYTEREV_OBJECTS) $(LIBS)

@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <time.h>
 
 #include "gpu_private.h"
@@ -125,6 +126,82 @@ static void describe_display(uint32_t width, uint32_t height)
 	VdCallGraphicsNotificationRoutines(EVENT_DISPLAY, &description);
 }
 
+enum {
+	ORDINAL_DISPLAY_INFORMATION = 0x1BA,
+	// How much of VdGetCurrentDisplayInformation is read for the address it copies from, and how far around it the
+	// copy is looked for.
+	DISPLAY_CODE_WORDS = 48,
+	DISPLAY_SEARCH_BYTES = 0x400,
+};
+
+// The kernel's own copy of the display information, which VdGetCurrentDisplayInformation copies out, and the size it
+// held. xbdm's and Aurora's screenshots read the front buffer by it, and the kernel leaves it at the 640x480 it opened
+// with: a 1280x720 frame came out read as 640x480, cut into strips (docs/HARDWARE.md, "Screenshots read the kernel's
+// front buffer size").
+static volatile uint16_t *kernel_front_size;
+static uint16_t kernel_front_size_was[2];
+
+// Where VdGetCurrentDisplayInformation's code builds an address with lis and then addi or a load or store off the same
+// register, the front buffer's size and scaler parameters as it gives them, close by: the copy, or NULL.
+static volatile uint16_t *find_kernel_front_size(void)
+{
+	HANDLE kernel = 0;
+	void *function = NULL;
+	if (XexGetModuleHandle("xboxkrnl.exe", &kernel) != 0 ||
+		XexGetProcedureAddress(kernel, ORDINAL_DISPLAY_INFORMATION, &function) < 0 || !function)
+		return NULL;
+	DISPLAY_INFO info;
+	memset(&info, 0, sizeof info);
+	VdGetCurrentDisplayInformation(&info);
+	const uint32_t *code = function;
+	uint32_t high[32] = {0};
+	bool has_high[32] = {false};
+	for (uint32_t i = 0; i < DISPLAY_CODE_WORDS; i++) {
+		const uint32_t word = code[i];
+		const uint32_t opcode = word >> 26;
+		const uint32_t rt = (word >> 21) & 31;
+		const uint32_t ra = (word >> 16) & 31;
+		if (opcode == 15 && ra == 0) {
+			high[rt] = (word & 0xFFFF) << 16;
+			has_high[rt] = true;
+			continue;
+		}
+		if (!has_high[ra] || !(opcode == 14 || (opcode >= 32 && opcode <= 45)))
+			continue;
+		const uint32_t near = high[ra] + (uint32_t)(int32_t)(int16_t)(word & 0xFFFF);
+		for (uint32_t at = near - DISPLAY_SEARCH_BYTES; at < near + DISPLAY_SEARCH_BYTES; at += 2) {
+			const uint8_t *bytes = (const uint8_t *)at;
+			if (!MmIsAddressValid(bytes) || !MmIsAddressValid(bytes + sizeof info) ||
+				!(MmQueryAddressProtect(at & ~0xFFFu) & PAGE_READWRITE))
+				continue;
+			if (memcmp(bytes, &info, 4) == 0 &&
+				memcmp(bytes + 8, info.scaler_parameters, sizeof info.scaler_parameters) == 0)
+				return (volatile uint16_t *)at;
+		}
+	}
+	return NULL;
+}
+
+static void tell_kernel_front_size(uint32_t width, uint32_t height)
+{
+	if (!kernel_front_size && !(kernel_front_size = find_kernel_front_size())) {
+		xsdk_log_write("present: the kernel's front buffer size wasn't found, so screenshots stay 640x480");
+		return;
+	}
+	kernel_front_size_was[0] = kernel_front_size[0];
+	kernel_front_size_was[1] = kernel_front_size[1];
+	kernel_front_size[0] = (uint16_t)width;
+	kernel_front_size[1] = (uint16_t)height;
+}
+
+static void restore_kernel_front_size(void)
+{
+	if (!kernel_front_size)
+		return;
+	kernel_front_size[0] = kernel_front_size_was[0];
+	kernel_front_size[1] = kernel_front_size_was[1];
+}
+
 // Runs in the kernel's interrupt handling, twice a frame; it only reads registers, flips and counts.
 static void on_interrupt(uint32_t source, void *context)
 {
@@ -195,6 +272,7 @@ NTSTATUS xsdk_present_open(
 	// XAM is told of the whole front buffer, bars and all, as VdSwap hands it over.
 	present.sized = xsdk_display_plan(present.width, present.height, present.width, &present.own_size);
 	describe_display(present.width, present.height);
+	tell_kernel_front_size(present.width, present.height);
 	const uint32_t pixels = xsdk_gpu_resolve_bytes(present.width, present.height) / 4;
 	for (uint32_t i = 0; i < buffer_count; i++) {
 		present.buffers[i] = xsdk_gpu_alloc(pixels * 4);
@@ -318,6 +396,7 @@ void xsdk_present_close(void)
 		(void)xsdk_thread_sleep(1);
 	// So the kernel doesn't call into the title once it unloads; XAM runs again afterwards (docs/HARDWARE.md).
 	VdSetGraphicsInterruptCallback(0, 0);
+	restore_kernel_front_size();
 	xsdk_display_close();
 	if (present.splash_held)
 		xsdk_splash_free();

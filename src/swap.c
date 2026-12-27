@@ -1,0 +1,405 @@
+// Swap for one block of 64 KB pages (include/xsdk/swap.h). Each page is in one of four states:
+// - none: not committed, the title's to commit;
+// - resident: committed and the title's;
+// - watched: committed but no access, so the next touch faults and the handler lifts the watch: a page still watched
+//   later wasn't used in between;
+// - out: in the file, decommitted; the next touch faults and the handler commits the page and reads it back.
+// A page going out is made read-only first, so a thread writing to it meanwhile faults and waits on the lock until it's
+// out, then reads it back: nothing written is lost.
+
+#include "xsdk/swap.h"
+
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "file_private.h"
+#include "xsdk/kernel.h"
+#include "xsdk/log.h"
+
+enum {
+	PAGE = XSDK_SWAP_PAGE_BYTES,
+	NONE = 0,
+	RESIDENT,
+	WATCHED,
+	OUT,
+	// RtlSetVectoredExceptionHandler and RtlClearVectoredExceptionHandler (docs/HARDWARE.md, milestone 40's probe).
+	ORDINAL_SET_HANDLER = 0x36D,
+	ORDINAL_CLEAR_HANDLER = 0x36E,
+	CODE_ACCESS_VIOLATION = 0xC0000005,
+	CONTINUE_EXECUTION = -1,
+	CONTINUE_SEARCH = 0,
+	// The exception record's words: the code, then the parameters from word 5, the second the address touched.
+	RECORD_CODE = 0,
+	RECORD_PARAMETERS = 4,
+	RECORD_ADDRESS = 6,
+	NO_SLOT = UINT32_MAX,
+	// How many pages a commit that failed for want of memory makes room for, by sending others out, before it gives up.
+	MAKE_ROOM_TRIES = 8,
+	// The file grows this much at a time, its new bytes left as they were: growing it a page at a time wrote 48 MB at
+	// 1 MB/s on a USB drive (results of tests/probe_page_swap.c), reading it back went at 17.
+	GROW_BYTES = 16 << 20,
+};
+
+typedef uint32_t (*SetHandler)(uint32_t first, uint32_t handler);
+typedef uint32_t (*ClearHandler)(uint32_t handle);
+
+static struct {
+	bool open;
+	uint8_t *base;
+	uint32_t pages;
+	HANDLE file;
+	int fd;
+	uint64_t file_end;
+	uint32_t handler;
+	RTL_CRITICAL_SECTION lock;
+	// Per page: its state, and its slot in the file while out.
+	uint8_t *state;
+	uint32_t *slot;
+	// The free slots, a stack.
+	uint32_t *free_slots;
+	uint32_t free_count;
+	// Where xsdk_swap_out and xsdk_swap_watch go on from.
+	uint32_t out_hand;
+	uint32_t watch_hand;
+	XsdkSwapStats stats;
+} swap;
+
+static uint8_t *page_at(uint32_t page)
+{
+	return swap.base + (size_t)page * PAGE;
+}
+
+static bool protect(uint32_t page, uint32_t protection)
+{
+	void *at = page_at(page);
+	uint32_t bytes = PAGE;
+	uint32_t old = 0;
+	return NT_SUCCESS(NtProtectVirtualMemory(&at, &bytes, protection, &old, 0));
+}
+
+static void count(uint8_t state, int32_t by)
+{
+	if (state == RESIDENT)
+		swap.stats.resident += by;
+	else if (state == WATCHED)
+		swap.stats.watched += by;
+	else if (state == OUT)
+		swap.stats.out += by;
+}
+
+static void set_state(uint32_t page, uint8_t state)
+{
+	count(swap.state[page], -1);
+	swap.state[page] = state;
+	count(state, 1);
+}
+
+// Writes one resident or watched page to the file and decommits it. The lock is held.
+static bool send_out(uint32_t page)
+{
+	if (!swap.free_count || !protect(page, PAGE_READONLY))
+		return false;
+	const uint32_t slot = swap.free_slots[--swap.free_count];
+	const uint64_t offset = (uint64_t)slot * PAGE;
+	IO_STATUS_BLOCK io_status;
+	if (offset + PAGE > swap.file_end) {
+		const uint64_t limit = (uint64_t)swap.pages * PAGE;
+		uint64_t end = (offset + PAGE + GROW_BYTES - 1) / GROW_BYTES * GROW_BYTES;
+		if (end > limit)
+			end = limit;
+		const FILE_END_OF_FILE_INFORMATION information = {.end_of_file = end};
+		if (NT_SUCCESS(NtSetInformationFile(
+				swap.file, &io_status, &information, sizeof information, FILE_END_OF_FILE_INFORMATION_CLASS)))
+			swap.file_end = end;
+	}
+	NTSTATUS status = NtWriteFile(swap.file, 0, NULL, NULL, &io_status, page_at(page), PAGE, &offset);
+	if (!NT_SUCCESS(status) || io_status.information != PAGE) {
+		swap.stats.errors++;
+		swap.free_slots[swap.free_count++] = slot;
+		protect(page, PAGE_READWRITE);
+		set_state(page, RESIDENT);
+		return false;
+	}
+	void *at = page_at(page);
+	uint32_t bytes = PAGE;
+	status = NtFreeVirtualMemory(&at, &bytes, MEM_DECOMMIT, 0);
+	if (!NT_SUCCESS(status)) {
+		swap.stats.errors++;
+		swap.free_slots[swap.free_count++] = slot;
+		protect(page, PAGE_READWRITE);
+		set_state(page, RESIDENT);
+		return false;
+	}
+	swap.slot[page] = slot;
+	set_state(page, OUT);
+	swap.stats.written++;
+	return true;
+}
+
+// The next page to send out, from the hand on: one not touched since it was watched, or failing that any resident one;
+// skip is a page not to pick. NO_SLOT when there's none. The lock is held.
+static uint32_t pick(uint32_t skip)
+{
+	for (int pass = 0; pass < 2; pass++) {
+		const uint8_t wanted = pass == 0 ? WATCHED : RESIDENT;
+		for (uint32_t n = 0; n < swap.pages; n++) {
+			const uint32_t page = (swap.out_hand + n) % swap.pages;
+			if (page != skip && swap.state[page] == wanted) {
+				swap.out_hand = (page + 1) % swap.pages;
+				return page;
+			}
+		}
+	}
+	return NO_SLOT;
+}
+
+// Commits an out page again and reads it back; if there's no memory to commit it, sends others out to make room. The
+// lock is held.
+static bool bring_in(uint32_t page)
+{
+	NTSTATUS status = 0;
+	for (int tries = 0; tries <= MAKE_ROOM_TRIES; tries++) {
+		void *at = page_at(page);
+		uint32_t bytes = PAGE;
+		status = NtAllocateVirtualMemory(&at, &bytes, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE, 0);
+		if (NT_SUCCESS(status))
+			break;
+		const uint32_t other = pick(page);
+		if (other == NO_SLOT || !send_out(other))
+			break;
+	}
+	if (!NT_SUCCESS(status)) {
+		swap.stats.errors++;
+		return false;
+	}
+	const uint32_t slot = swap.slot[page];
+	const uint64_t offset = (uint64_t)slot * PAGE;
+	IO_STATUS_BLOCK io_status;
+	status = NtReadFile(swap.file, 0, NULL, NULL, &io_status, page_at(page), PAGE, &offset);
+	if (!NT_SUCCESS(status) || io_status.information != PAGE) {
+		swap.stats.errors++;
+		return false;
+	}
+	swap.free_slots[swap.free_count++] = slot;
+	swap.slot[page] = NO_SLOT;
+	set_state(page, RESIDENT);
+	swap.stats.read++;
+	return true;
+}
+
+// Makes a page the title's again, whatever it was. The lock is held.
+static bool restore(uint32_t page)
+{
+	switch (swap.state[page]) {
+	case WATCHED:
+		if (!protect(page, PAGE_READWRITE))
+			return false;
+		set_state(page, RESIDENT);
+		swap.stats.soft_faults++;
+		return true;
+	case OUT:
+		return bring_in(page);
+	case RESIDENT:
+		// Another thread brought it back, or a write out failed and left it read-only: read-write again, or the fault
+		// would come back forever.
+		return protect(page, PAGE_READWRITE);
+	default:
+		return false;
+	}
+}
+
+// Runs on the faulting thread, with the exception record and the register context it resumes from (milestone 40's
+// probe). Only faults on the block's pages are the swap's.
+static int32_t handler(uint32_t pointers, uint32_t second, uint32_t third, uint32_t fourth)
+{
+	(void)second;
+	(void)third;
+	(void)fourth;
+	if (!swap.open || !pointers)
+		return CONTINUE_SEARCH;
+	const uint32_t *record = (const uint32_t *)((const uint32_t *)pointers)[0];
+	if (!record || record[RECORD_CODE] != CODE_ACCESS_VIOLATION || record[RECORD_PARAMETERS] < 2)
+		return CONTINUE_SEARCH;
+	const uint8_t *address = (const uint8_t *)record[RECORD_ADDRESS];
+	if (address < swap.base || address >= swap.base + (size_t)swap.pages * PAGE)
+		return CONTINUE_SEARCH;
+	const uint32_t page = (uint32_t)(address - swap.base) / PAGE;
+	RtlEnterCriticalSection(&swap.lock);
+	const bool restored = restore(page);
+	RtlLeaveCriticalSection(&swap.lock);
+	// The context still names the instruction that faulted, which runs again.
+	return restored ? CONTINUE_EXECUTION : CONTINUE_SEARCH;
+}
+
+static void *kernel_export(uint32_t ordinal)
+{
+	HANDLE kernel = 0;
+	void *address = NULL;
+	if (XexGetModuleHandle("xboxkrnl.exe", &kernel) != 0 || XexGetProcedureAddress(kernel, ordinal, &address) < 0)
+		return NULL;
+	return address;
+}
+
+bool xsdk_swap_open(const char *path, void *base, uint32_t bytes)
+{
+	if (swap.open || !base || !bytes || (uintptr_t)base % PAGE || bytes % PAGE)
+		return false;
+	const uint32_t pages = bytes / PAGE;
+	uint8_t *state = calloc(pages, 1);
+	uint32_t *slot = malloc(pages * sizeof *slot);
+	uint32_t *free_slots = malloc(pages * sizeof *free_slots);
+	SetHandler set = (SetHandler)kernel_export(ORDINAL_SET_HANDLER);
+	const int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (!state || !slot || !free_slots || !set || fd < 0) {
+		xsdk_log_write("swap: can't open %s for %u MB", path, (unsigned)(bytes >> 20));
+		free(state);
+		free(slot);
+		free(free_slots);
+		if (fd >= 0)
+			close(fd);
+		return false;
+	}
+	for (uint32_t n = 0; n < pages; n++) {
+		slot[n] = NO_SLOT;
+		// The lowest slots are taken first, so the file grows only as far as it's used.
+		free_slots[n] = pages - 1 - n;
+	}
+	swap = (typeof(swap)){
+		.base = base,
+		.pages = pages,
+		.file = xsdk_file_handle(fd),
+		.fd = fd,
+		.state = state,
+		.slot = slot,
+		.free_slots = free_slots,
+		.free_count = pages,
+	};
+	RtlInitializeCriticalSection(&swap.lock);
+	// Passed as both arguments, as milestone 40's probe did, so that either form takes it.
+	swap.handler = set((uint32_t)handler, (uint32_t)handler);
+	__atomic_store_n(&swap.open, true, __ATOMIC_RELEASE);
+	xsdk_log_write("swap: %s for %u MB", path, (unsigned)(bytes >> 20));
+	return true;
+}
+
+void xsdk_swap_close(void)
+{
+	if (!swap.open)
+		return;
+	RtlEnterCriticalSection(&swap.lock);
+	for (uint32_t page = 0; page < swap.pages; page++)
+		restore(page);
+	__atomic_store_n(&swap.open, false, __ATOMIC_RELEASE);
+	RtlLeaveCriticalSection(&swap.lock);
+	ClearHandler clear = (ClearHandler)kernel_export(ORDINAL_CLEAR_HANDLER);
+	if (clear)
+		clear(swap.handler);
+	close(swap.fd);
+	free(swap.state);
+	free(swap.slot);
+	free(swap.free_slots);
+	swap.state = NULL;
+}
+
+// The pages wholly or partly under at to at + bytes, clipped to the block; false if none.
+static bool page_span(const void *at, uint32_t bytes, uint32_t *first, uint32_t *end)
+{
+	const uint8_t *lo = at;
+	const uint8_t *hi = lo + bytes;
+	const uint8_t *block_end = swap.base + (size_t)swap.pages * PAGE;
+	if (!swap.open || !bytes || hi <= swap.base || lo >= block_end)
+		return false;
+	if (lo < swap.base)
+		lo = swap.base;
+	if (hi > block_end)
+		hi = block_end;
+	*first = (uint32_t)(lo - swap.base) / PAGE;
+	*end = (uint32_t)(hi - swap.base + PAGE - 1) / PAGE;
+	return true;
+}
+
+void xsdk_swap_committed(void *at, uint32_t bytes)
+{
+	uint32_t page, end;
+	if (!page_span(at, bytes, &page, &end))
+		return;
+	RtlEnterCriticalSection(&swap.lock);
+	for (; page < end; page++)
+		if (swap.state[page] == NONE)
+			set_state(page, RESIDENT);
+	RtlLeaveCriticalSection(&swap.lock);
+}
+
+void xsdk_swap_decommitted(void *at, uint32_t bytes)
+{
+	uint32_t page, end;
+	if (!page_span(at, bytes, &page, &end))
+		return;
+	RtlEnterCriticalSection(&swap.lock);
+	for (; page < end; page++) {
+		if (swap.state[page] == OUT) {
+			swap.free_slots[swap.free_count++] = swap.slot[page];
+			swap.slot[page] = NO_SLOT;
+		}
+		// A watched page's protection goes with it; a page committed again is read-write.
+		set_state(page, NONE);
+	}
+	RtlLeaveCriticalSection(&swap.lock);
+}
+
+uint32_t xsdk_swap_out(uint32_t bytes)
+{
+	if (!swap.open)
+		return 0;
+	uint32_t freed = 0;
+	RtlEnterCriticalSection(&swap.lock);
+	while (freed < bytes) {
+		const uint32_t page = pick(NO_SLOT);
+		if (page == NO_SLOT || !send_out(page))
+			break;
+		freed += PAGE;
+	}
+	RtlLeaveCriticalSection(&swap.lock);
+	return freed;
+}
+
+void xsdk_swap_watch(uint32_t pages)
+{
+	if (!swap.open)
+		return;
+	RtlEnterCriticalSection(&swap.lock);
+	for (uint32_t n = 0; n < swap.pages && pages; n++) {
+		const uint32_t page = swap.watch_hand;
+		swap.watch_hand = (swap.watch_hand + 1) % swap.pages;
+		if (swap.state[page] == RESIDENT && protect(page, PAGE_NOACCESS)) {
+			set_state(page, WATCHED);
+			pages--;
+		}
+	}
+	RtlLeaveCriticalSection(&swap.lock);
+}
+
+void xsdk_swap_in(const void *at, uint32_t bytes)
+{
+	uint32_t page, end;
+	if (!page_span(at, bytes, &page, &end))
+		return;
+	RtlEnterCriticalSection(&swap.lock);
+	for (; page < end; page++)
+		if (swap.state[page] == WATCHED || swap.state[page] == OUT)
+			restore(page);
+	RtlLeaveCriticalSection(&swap.lock);
+}
+
+void xsdk_swap_stats(XsdkSwapStats *stats)
+{
+	if (!swap.open) {
+		*stats = (XsdkSwapStats){0};
+		return;
+	}
+	RtlEnterCriticalSection(&swap.lock);
+	*stats = swap.stats;
+	RtlLeaveCriticalSection(&swap.lock);
+}
