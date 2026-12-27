@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <stdio.h>
 
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
@@ -97,6 +98,100 @@ static void *writer(void *unused)
 	return NULL;
 }
 
+// Atomics under the swap, as Ruffle's locks use them: threads adding to counters spread over the block with atomic
+// adds, and taking a spin lock that guards two words that must stay equal, while pages go out and are watched under
+// them all the time. Each count must come out exact.
+enum { ADDERS = 4, RUN_US = 40 * 1000000, SPREAD = PAGES / 2 };
+static uint32_t adds_done[ADDERS];
+static volatile bool adders_stop;
+static volatile bool adders_go;
+static uint32_t adders_done;
+static uint32_t lock_word_at, pair_at;
+
+static uint32_t *word_of(uint32_t page, uint32_t word)
+{
+	return block + (size_t)page * WORDS + word;
+}
+
+static void *adder(void *argument)
+{
+	const uint32_t n = (uint32_t)(uintptr_t)argument;
+	while (!adders_go)
+		;
+	uint32_t *lock = block + lock_word_at;
+	uint32_t *pair = block + pair_at;
+	uint32_t i = 0;
+	for (; !adders_stop; i++) {
+		// A counter per page, one word per thread so the threads share pages but not words, and one word shared.
+		const uint32_t page = (i * 7 + n * 13) % SPREAD;
+		__atomic_fetch_add(word_of(page, 1 + n), 1, __ATOMIC_SEQ_CST);
+		__atomic_fetch_add(word_of(page, 0), 1, __ATOMIC_SEQ_CST);
+		if (i % 16 == 0) {
+			uint32_t expected = 0;
+			while (!__atomic_compare_exchange_n(lock, &expected, n + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+				expected = 0;
+			const uint32_t a = pair[0];
+			const uint32_t b = pair[WORDS * 8];
+			if (a != b)
+				xsdk_log_write("adder %u: the pair differs under the lock: %u and %u", (unsigned)n, (unsigned)a, (unsigned)b);
+			pair[0] = a + 1;
+			pair[WORDS * 8] = b + 1;
+			__atomic_store_n(lock, 0, __ATOMIC_RELEASE);
+		}
+	}
+	adds_done[n] = i;
+	__atomic_fetch_add(&adders_done, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void atomics_case(void)
+{
+	for (uint32_t page = 0; page < PAGES; page++)
+		memset(word_of(page, 0), 0, PAGE);
+	lock_word_at = (SPREAD + 3) * WORDS;
+	pair_at = (SPREAD + 5) * WORDS + 100;
+	pthread_t threads[ADDERS];
+	for (uint32_t n = 0; n < ADDERS; n++)
+		check(pthread_create(&threads[n], NULL, adder, (void *)(uintptr_t)n) == 0, "an adder starts");
+	adders_go = true;
+	uint32_t rounds = 0;
+	const uint64_t started = now_us();
+	while (now_us() - started < RUN_US) {
+		xsdk_swap_out(512 << 10);
+		xsdk_swap_watch(64);
+		rounds++;
+	}
+	adders_stop = true;
+	for (uint32_t n = 0; n < ADDERS; n++)
+		pthread_join(threads[n], NULL);
+	XsdkSwapStats stats;
+	xsdk_swap_stats(&stats);
+	xsdk_log_write("atomics: %u rounds in %u ms; %u written, %u read, %u soft faults, %u errors", (unsigned)rounds,
+		(unsigned)((now_us() - started) / 1000), (unsigned)stats.written, (unsigned)stats.read,
+		(unsigned)stats.soft_faults, (unsigned)stats.errors);
+	uint64_t shared = 0, own[ADDERS] = {0};
+	for (uint32_t page = 0; page < SPREAD; page++) {
+		shared += *word_of(page, 0);
+		for (uint32_t n = 0; n < ADDERS; n++)
+			own[n] += *word_of(page, 1 + n);
+	}
+	char line[96];
+	uint64_t all = 0, locked = 0;
+	for (uint32_t n = 0; n < ADDERS; n++)
+		all += adds_done[n], locked += (adds_done[n] + 15) / 16;
+	snprintf(line, sizeof line, "the shared counters add up: %llu of %llu", (unsigned long long)shared, (unsigned long long)all);
+	check(shared == all, line);
+	for (uint32_t n = 0; n < ADDERS; n++) {
+		snprintf(line, sizeof line, "adder %u's counters add up: %llu of %u", (unsigned)n, (unsigned long long)own[n],
+			(unsigned)adds_done[n]);
+		check(own[n] == adds_done[n], line);
+	}
+	const uint32_t *pair = block + pair_at;
+	snprintf(line, sizeof line, "the locked pair: %u and %u, of %llu", (unsigned)pair[0], (unsigned)pair[WORDS * 8],
+		(unsigned long long)locked);
+	check(pair[0] == pair[WORDS * 8] && pair[0] == locked, line);
+}
+
 int main(void)
 {
 	xsdk_log_write("probe_page_swap: %u MB free at the start", (unsigned)free_mb());
@@ -157,6 +252,15 @@ int main(void)
 		(unsigned)(took / 1000), (unsigned)stats.errors);
 	check(wrong == 0, "every page holds its pattern after coming back");
 	check(stats.out == 0 && stats.errors == 0, "nothing left out, no errors");
+
+	FILE *mode = fopen("probe_page_swap.txt", "r");
+	if (mode) {
+		fclose(mode);
+		atomics_case();
+		xsdk_swap_close();
+		unlink("probe_page_swap.bin");
+		goto end;
+	}
 
 	// A writer on another thread while pages go out and come back under it.
 	pthread_t thread;

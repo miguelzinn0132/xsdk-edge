@@ -7,6 +7,7 @@
 #include <time.h>
 
 #include "gpu_private.h"
+#include "terminate_private.h"
 #include "xsdk/display.h"
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
@@ -182,11 +183,19 @@ static volatile uint16_t *find_kernel_front_size(void)
 	return NULL;
 }
 
+static void restore_kernel_front_size(void);
+
 static void tell_kernel_front_size(uint32_t width, uint32_t height)
 {
 	if (!kernel_front_size && !(kernel_front_size = find_kernel_front_size())) {
 		xsdk_log_write("present: the kernel's front buffer size wasn't found, so screenshots stay 640x480");
 		return;
+	}
+	static bool ending_set;
+	if (!ending_set) {
+		ending_set = true;
+		// Ended from outside, the title puts the kernel's size back too.
+		xsdk_terminate_also(restore_kernel_front_size);
 	}
 	kernel_front_size_was[0] = kernel_front_size[0];
 	kernel_front_size_was[1] = kernel_front_size[1];

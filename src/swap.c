@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "file_private.h"
+#include "terminate_private.h"
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
 
@@ -53,6 +54,7 @@ static struct {
 	int fd;
 	uint64_t file_end;
 	uint32_t handler;
+	ClearHandler clear;
 	RTL_CRITICAL_SECTION lock;
 	// Per page: its state, and its slot in the file while out.
 	uint8_t *state;
@@ -64,7 +66,15 @@ static struct {
 	uint32_t out_hand;
 	uint32_t watch_hand;
 	XsdkSwapStats stats;
+	// Why the last page that couldn't be restored wasn't: the step and its status.
+	const char *failed_step;
+	NTSTATUS failed_status;
 } swap;
+
+// Pages go to and from the file through this, copied by the CPU: written or read in place, by the drive's DMA, a few
+// atomic adds of 300,000 were lost with pages going out under four threads adding (tests/probe_page_swap.c, atomics).
+// Only used with the lock held.
+static uint8_t bounce[PAGE] __attribute__((aligned(128)));
 
 static uint8_t *page_at(uint32_t page)
 {
@@ -104,6 +114,10 @@ static bool send_out(uint32_t page)
 	const uint32_t slot = swap.free_slots[--swap.free_count];
 	const uint64_t offset = (uint64_t)slot * PAGE;
 	IO_STATUS_BLOCK io_status;
+	// Read-only, other threads' writes fault and wait on the lock; what they wrote before is all in the copy.
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	memcpy(bounce, page_at(page), PAGE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	if (offset + PAGE > swap.file_end) {
 		const uint64_t limit = (uint64_t)swap.pages * PAGE;
 		uint64_t end = (offset + PAGE + GROW_BYTES - 1) / GROW_BYTES * GROW_BYTES;
@@ -114,7 +128,7 @@ static bool send_out(uint32_t page)
 				swap.file, &io_status, &information, sizeof information, FILE_END_OF_FILE_INFORMATION_CLASS)))
 			swap.file_end = end;
 	}
-	NTSTATUS status = NtWriteFile(swap.file, 0, NULL, NULL, &io_status, page_at(page), PAGE, &offset);
+	NTSTATUS status = NtWriteFile(swap.file, 0, NULL, NULL, &io_status, bounce, PAGE, &offset);
 	if (!NT_SUCCESS(status) || io_status.information != PAGE) {
 		swap.stats.errors++;
 		swap.free_slots[swap.free_count++] = slot;
@@ -172,14 +186,20 @@ static bool bring_in(uint32_t page)
 	}
 	if (!NT_SUCCESS(status)) {
 		swap.stats.errors++;
+		swap.failed_step = "commit", swap.failed_status = status;
 		return false;
 	}
 	const uint32_t slot = swap.slot[page];
 	const uint64_t offset = (uint64_t)slot * PAGE;
 	IO_STATUS_BLOCK io_status;
-	status = NtReadFile(swap.file, 0, NULL, NULL, &io_status, page_at(page), PAGE, &offset);
+	status = NtReadFile(swap.file, 0, NULL, NULL, &io_status, bounce, PAGE, &offset);
+	if (NT_SUCCESS(status) && io_status.information == PAGE) {
+		memcpy(page_at(page), bounce, PAGE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	}
 	if (!NT_SUCCESS(status) || io_status.information != PAGE) {
 		swap.stats.errors++;
+		swap.failed_step = "read", swap.failed_status = status;
 		return false;
 	}
 	swap.free_slots[swap.free_count++] = slot;
@@ -227,8 +247,18 @@ static int32_t handler(uint32_t pointers, uint32_t second, uint32_t third, uint3
 		return CONTINUE_SEARCH;
 	const uint32_t page = (uint32_t)(address - swap.base) / PAGE;
 	RtlEnterCriticalSection(&swap.lock);
+	const uint8_t state = swap.state[page];
+	swap.failed_step = "state", swap.failed_status = 0;
 	const bool restored = restore(page);
+	const char *step = swap.failed_step;
+	const NTSTATUS status = swap.failed_status;
 	RtlLeaveCriticalSection(&swap.lock);
+	// The title ends after this, with nothing else to say why.
+	if (!restored)
+		xsdk_log_write("swap: a %s at %08X, page %u, %s, wasn't restored: %s %08X, at %08X",
+			record[RECORD_PARAMETERS + 1] ? "write" : "read", (unsigned)(uintptr_t)address, (unsigned)page,
+			state == NONE ? "not committed" : state == RESIDENT ? "resident" : state == WATCHED ? "watched" : "out", step,
+			(unsigned)status, (unsigned)record[3]);
 	// The context still names the instruction that faulted, which runs again.
 	return restored ? CONTINUE_EXECUTION : CONTINUE_SEARCH;
 }
@@ -240,6 +270,16 @@ static void *kernel_export(uint32_t ordinal)
 	if (XexGetModuleHandle("xboxkrnl.exe", &kernel) != 0 || XexGetProcedureAddress(kernel, ordinal, &address) < 0)
 		return NULL;
 	return address;
+}
+
+// When the title ends, by itself or from outside: the handler comes out of the kernel, as one left pointing into a
+// title that's gone froze the console as Xbox Home ended it. A raw kernel call only, as xsdk_on_terminate's routine.
+static void swap_ending(void)
+{
+	if (!__atomic_exchange_n(&swap.open, false, __ATOMIC_ACQ_REL))
+		return;
+	if (swap.clear)
+		swap.clear(swap.handler);
 }
 
 bool xsdk_swap_open(const char *path, void *base, uint32_t bytes)
@@ -278,8 +318,14 @@ bool xsdk_swap_open(const char *path, void *base, uint32_t bytes)
 	};
 	RtlInitializeCriticalSection(&swap.lock);
 	// Passed as both arguments, as milestone 40's probe did, so that either form takes it.
+	swap.clear = (ClearHandler)kernel_export(ORDINAL_CLEAR_HANDLER);
 	swap.handler = set((uint32_t)handler, (uint32_t)handler);
 	__atomic_store_n(&swap.open, true, __ATOMIC_RELEASE);
+	static bool ending_set;
+	if (!ending_set) {
+		ending_set = true;
+		xsdk_terminate_also(swap_ending);
+	}
 	xsdk_log_write("swap: %s for %u MB", path, (unsigned)(bytes >> 20));
 	return true;
 }
@@ -293,9 +339,8 @@ void xsdk_swap_close(void)
 		restore(page);
 	__atomic_store_n(&swap.open, false, __ATOMIC_RELEASE);
 	RtlLeaveCriticalSection(&swap.lock);
-	ClearHandler clear = (ClearHandler)kernel_export(ORDINAL_CLEAR_HANDLER);
-	if (clear)
-		clear(swap.handler);
+	if (swap.clear)
+		swap.clear(swap.handler);
 	close(swap.fd);
 	free(swap.state);
 	free(swap.slot);
