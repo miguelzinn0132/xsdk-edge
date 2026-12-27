@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
@@ -141,6 +142,13 @@ enum {
 // front buffer size").
 static volatile uint16_t *kernel_front_size;
 static uint16_t kernel_front_size_was[2];
+// The scaler's source size in the same copy, scaler_parameters[2] and [3]: Aurora's screenshots take theirs from it,
+// 640x480 of a 1280x720 frame, its top left corner, where xbdm's take the front buffer size. Only changed where it was
+// the front buffer size too.
+static volatile uint32_t *kernel_scaler_source;
+static uint32_t kernel_scaler_source_was[2];
+// Whether the frame's size is to stay there: not once it's been put back.
+static volatile bool kernel_front_size_kept;
 
 // Where VdGetCurrentDisplayInformation's code builds an address with lis and then addi or a load or store off the same
 // register, the front buffer's size and scaler parameters as it gives them, close by: the copy, or NULL.
@@ -199,16 +207,32 @@ static void tell_kernel_front_size(uint32_t width, uint32_t height)
 	}
 	kernel_front_size_was[0] = kernel_front_size[0];
 	kernel_front_size_was[1] = kernel_front_size[1];
+	volatile uint32_t *source =
+		(volatile uint32_t *)((volatile uint8_t *)kernel_front_size + offsetof(DISPLAY_INFO, scaler_parameters)) + 2;
+	if (source[0] == kernel_front_size_was[0] && source[1] == kernel_front_size_was[1]) {
+		kernel_scaler_source = source;
+		kernel_scaler_source_was[0] = source[0];
+		kernel_scaler_source_was[1] = source[1];
+		source[0] = width;
+		source[1] = height;
+	}
 	kernel_front_size[0] = (uint16_t)width;
 	kernel_front_size[1] = (uint16_t)height;
+	kernel_front_size_kept = true;
 }
 
 static void restore_kernel_front_size(void)
 {
 	if (!kernel_front_size)
 		return;
+	kernel_front_size_kept = false;
+	__asm__ volatile("sync" ::: "memory");
 	kernel_front_size[0] = kernel_front_size_was[0];
 	kernel_front_size[1] = kernel_front_size_was[1];
+	if (kernel_scaler_source) {
+		kernel_scaler_source[0] = kernel_scaler_source_was[0];
+		kernel_scaler_source[1] = kernel_scaler_source_was[1];
+	}
 }
 
 // Runs in the kernel's interrupt handling, twice a frame; it only reads registers, flips and counts.
@@ -231,6 +255,16 @@ static void on_interrupt(uint32_t source, void *context)
 		return;
 	}
 	const Shown *const shown = &present.shown[next % QUEUE_SLOTS];
+	// The kernel may put its own size back (a mode change, the Guide): screenshots take the frame's again.
+	if (kernel_front_size_kept && (kernel_front_size[0] != present.width || kernel_front_size[1] != present.height)) {
+		kernel_front_size[0] = (uint16_t)present.width;
+		kernel_front_size[1] = (uint16_t)present.height;
+	}
+	if (kernel_front_size_kept && kernel_scaler_source &&
+		(kernel_scaler_source[0] != present.width || kernel_scaler_source[1] != present.height)) {
+		kernel_scaler_source[0] = present.width;
+		kernel_scaler_source[1] = present.height;
+	}
 	if (present.sized)
 		xsdk_display_flip_sized(shown->address, &shown->size);
 	else
@@ -344,6 +378,37 @@ uint32_t xsdk_present_buffer_address(uint32_t index)
 {
 	assert(present.open && index < present.buffer_count);
 	return present.addresses[index] + present.frame_offset_bytes;
+}
+
+void xsdk_present_draw_over_shown(const uint8_t *rgba, uint32_t width, uint32_t height, uint32_t x, uint32_t y)
+{
+	if (!present.open || !rgba)
+		return;
+	const uint32_t shown = xsdk_display_shown_address();
+	volatile uint32_t *frame = NULL;
+	for (uint32_t i = 0; i < present.buffer_count; i++) {
+		if (present.addresses[i] == shown || present.addresses[i] + present.frame_offset_bytes == shown)
+			frame = present.buffers[i] + present.frame_offset_bytes / 4;
+	}
+	if (!frame)
+		return;
+	for (uint32_t row = 0; row < height && y + row < present.height; row++) {
+		for (uint32_t column = 0; column < width && x + column < present.width; column++) {
+			const uint8_t *p = rgba + (row * width + column) * 4;
+			const uint32_t a = p[3];
+			if (!a)
+				continue;
+			// Stored as the splash stores them: blue, green, red, then alpha, in that order of bytes.
+			volatile uint32_t *at = frame + (xsdk_tiled_2d(x + column, y + row, present.width, 2) >> 2);
+			const uint32_t was = a == 255 ? 0 : *at;
+			const uint32_t keep = 255 - a;
+			const uint32_t blue = p[2] + ((was >> 24) * keep + 127) / 255;
+			const uint32_t green = p[1] + ((was >> 16 & 0xFF) * keep + 127) / 255;
+			const uint32_t red = p[0] + ((was >> 8 & 0xFF) * keep + 127) / 255;
+			*at = (blue > 255 ? 255 : blue) << 24 | (green > 255 ? 255 : green) << 16 | (red > 255 ? 255 : red) << 8 | 0xFF;
+		}
+	}
+	__asm__ volatile("sync" ::: "memory");
 }
 
 volatile uint32_t *xsdk_present_pixels(uint32_t address)

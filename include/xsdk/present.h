@@ -48,6 +48,10 @@ NTSTATUS xsdk_present_begin(uint32_t *address, uint32_t timeout_ms);
 uint32_t xsdk_present_buffer_address(uint32_t index);
 // The CPU's view of the frame at an address xsdk_present_begin gave.
 volatile uint32_t *xsdk_present_pixels(uint32_t address);
+// Draws premultiplied RGBA pixels, width by height with rows width * 4 bytes apart, over the frame on screen now at x,
+// y, from the CPU: for what the title has to say while it's stuck in a long frame and shows nothing new. The next
+// frame shown covers it. Any thread may call it; nothing happens if no frame of this is on screen.
+void xsdk_present_draw_over_shown(const uint8_t *rgba, uint32_t width, uint32_t height, uint32_t x, uint32_t y);
 // Queues the frame resolved into that buffer; the vblank callback shows it once the GPU has finished it. The frame goes
 // through the kernel's swap, so while the Guide is open XAM draws it under the Guide in a surface of XAM's, which shows
 // instead. XAM's drawing changes eDRAM: see XsdkGpuStats's system_draws.

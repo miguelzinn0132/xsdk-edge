@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "file_private.h"
+#include <stdio.h>
 #include "terminate_private.h"
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
@@ -59,6 +60,9 @@ static struct {
 	// Per page: its state, and its slot in the file while out.
 	uint8_t *state;
 	uint32_t *slot;
+	// Per page: how many of the kernel's reads and writes have it now (xsdk_swap_hold); a held page doesn't go out or
+	// get watched, for the kernel may move data to and from it by DMA, past what the page's protection catches.
+	uint8_t *held;
 	// The free slots, a stack.
 	uint32_t *free_slots;
 	uint32_t free_count;
@@ -66,6 +70,8 @@ static struct {
 	uint32_t out_hand;
 	uint32_t watch_hand;
 	XsdkSwapStats stats;
+	// What bring_in keeps free (xsdk_swap_reserve).
+	uint32_t reserve;
 	// Why the last page that couldn't be restored wasn't: the step and its status.
 	const char *failed_step;
 	NTSTATUS failed_status;
@@ -160,7 +166,7 @@ static uint32_t pick(uint32_t skip)
 		const uint8_t wanted = pass == 0 ? WATCHED : RESIDENT;
 		for (uint32_t n = 0; n < swap.pages; n++) {
 			const uint32_t page = (swap.out_hand + n) % swap.pages;
-			if (page != skip && swap.state[page] == wanted) {
+			if (page != skip && swap.state[page] == wanted && !swap.held[page]) {
 				swap.out_hand = (page + 1) % swap.pages;
 				return page;
 			}
@@ -169,11 +175,23 @@ static uint32_t pick(uint32_t skip)
 	return NO_SLOT;
 }
 
+static uint32_t free_bytes(void)
+{
+	MM_QUERY_STATISTICS_RESULT s = {.size = sizeof s};
+	return NT_SUCCESS(MmQueryStatistics(&s)) ? s.title.available_pages * 4096 : UINT32_MAX;
+}
+
 // Commits an out page again and reads it back; if there's no memory to commit it, sends others out to make room. The
 // lock is held.
 static bool bring_in(uint32_t page)
 {
 	NTSTATUS status = 0;
+	// The reserve first, a page more than it, a few pages at a time at most so one fault doesn't wait long.
+	for (int n = 0; swap.reserve && n < 4 && free_bytes() < swap.reserve + PAGE; n++) {
+		const uint32_t other = pick(page);
+		if (other == NO_SLOT || !send_out(other))
+			break;
+	}
 	for (int tries = 0; tries <= MAKE_ROOM_TRIES; tries++) {
 		void *at = page_at(page);
 		uint32_t bytes = PAGE;
@@ -230,6 +248,40 @@ static bool restore(uint32_t page)
 	}
 }
 
+// A fault that isn't the swap's ends the title with nothing said, the kernel's to handle: it says where first, once,
+// with the return addresses up the faulting thread's stack, for the title's map to name.
+static void say_passed_on(const uint32_t *record, uint32_t context)
+{
+	static volatile uint32_t said;
+	if (__atomic_exchange_n(&said, 1, __ATOMIC_ACQ_REL))
+		return;
+	// The context: flags, msr, iar, lr, ctr, then the 64-bit gprs from 0x18 (xenia's X_CONTEXT).
+	const uint32_t *c = (const uint32_t *)context;
+	const uint32_t lr = c ? c[3] : 0, sp = c ? (uint32_t)((const uint64_t *)(context + 0x18))[1] : 0;
+	char line[256];
+	int n = snprintf(line, sizeof line, "fault passed on: code %08X at %08X, %s %08X, lr %08X, r13 %08X; back:",
+		(unsigned)record[RECORD_CODE], (unsigned)record[3],
+		record[RECORD_PARAMETERS] >= 2 ? (record[RECORD_PARAMETERS + 1] ? "writing" : "reading") : "address",
+		(unsigned)(record[RECORD_PARAMETERS] >= 2 ? record[RECORD_ADDRESS] : 0), (unsigned)lr,
+		(unsigned)(c ? (uint32_t)((const uint64_t *)(context + 0x18))[13] : 0));
+	uint32_t frame = sp;
+	for (int i = 0; i < 12 && n > 0 && n < (int)sizeof line - 10; i++) {
+		if (!frame || (frame & 3) || !MmIsAddressValid((void *)frame))
+			break;
+		const uint32_t caller = *(const uint32_t *)frame;
+		if (!caller || caller <= frame || !MmIsAddressValid((void *)(caller - 8)))
+			break;
+		n += snprintf(line + n, sizeof line - n, " %08X", (unsigned)*(const uint32_t *)(caller - 8));
+		frame = caller;
+	}
+	xsdk_log_write("%s", line);
+	// The block's start, so an address in it reads as an offset, and the registers r0 to r12 (their low words).
+	n = snprintf(line, sizeof line, "fault passed on: block at %08X; r0-r12:", (unsigned)(uintptr_t)swap.base);
+	for (int r = 0; c && r <= 12 && n > 0 && n < (int)sizeof line - 10; r++)
+		n += snprintf(line + n, sizeof line - n, " %08X", (unsigned)((const uint64_t *)(context + 0x18))[r]);
+	xsdk_log_write("%s", line);
+}
+
 // Runs on the faulting thread, with the exception record and the register context it resumes from (milestone 40's
 // probe). Only faults on the block's pages are the swap's.
 static int32_t handler(uint32_t pointers, uint32_t second, uint32_t third, uint32_t fourth)
@@ -240,11 +292,18 @@ static int32_t handler(uint32_t pointers, uint32_t second, uint32_t third, uint3
 	if (!swap.open || !pointers)
 		return CONTINUE_SEARCH;
 	const uint32_t *record = (const uint32_t *)((const uint32_t *)pointers)[0];
-	if (!record || record[RECORD_CODE] != CODE_ACCESS_VIOLATION || record[RECORD_PARAMETERS] < 2)
+	const uint32_t context = ((const uint32_t *)pointers)[1];
+	if (!record)
 		return CONTINUE_SEARCH;
+	if (record[RECORD_CODE] != CODE_ACCESS_VIOLATION || record[RECORD_PARAMETERS] < 2) {
+		say_passed_on(record, context);
+		return CONTINUE_SEARCH;
+	}
 	const uint8_t *address = (const uint8_t *)record[RECORD_ADDRESS];
-	if (address < swap.base || address >= swap.base + (size_t)swap.pages * PAGE)
+	if (address < swap.base || address >= swap.base + (size_t)swap.pages * PAGE) {
+		say_passed_on(record, context);
 		return CONTINUE_SEARCH;
+	}
 	const uint32_t page = (uint32_t)(address - swap.base) / PAGE;
 	RtlEnterCriticalSection(&swap.lock);
 	const uint8_t state = swap.state[page];
@@ -290,10 +349,12 @@ bool xsdk_swap_open(const char *path, void *base, uint32_t bytes)
 	uint8_t *state = calloc(pages, 1);
 	uint32_t *slot = malloc(pages * sizeof *slot);
 	uint32_t *free_slots = malloc(pages * sizeof *free_slots);
+	uint8_t *held = calloc(pages, 1);
 	SetHandler set = (SetHandler)kernel_export(ORDINAL_SET_HANDLER);
 	const int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-	if (!state || !slot || !free_slots || !set || fd < 0) {
+	if (!state || !slot || !free_slots || !held || !set || fd < 0) {
 		xsdk_log_write("swap: can't open %s for %u MB", path, (unsigned)(bytes >> 20));
+		free(held);
 		free(state);
 		free(slot);
 		free(free_slots);
@@ -313,6 +374,7 @@ bool xsdk_swap_open(const char *path, void *base, uint32_t bytes)
 		.fd = fd,
 		.state = state,
 		.slot = slot,
+		.held = held,
 		.free_slots = free_slots,
 		.free_count = pages,
 	};
@@ -418,7 +480,7 @@ void xsdk_swap_watch(uint32_t pages)
 	for (uint32_t n = 0; n < swap.pages && pages; n++) {
 		const uint32_t page = swap.watch_hand;
 		swap.watch_hand = (swap.watch_hand + 1) % swap.pages;
-		if (swap.state[page] == RESIDENT && protect(page, PAGE_NOACCESS)) {
+		if (swap.state[page] == RESIDENT && !swap.held[page] && protect(page, PAGE_NOACCESS)) {
 			set_state(page, WATCHED);
 			pages--;
 		}
@@ -436,6 +498,38 @@ void xsdk_swap_in(const void *at, uint32_t bytes)
 		if (swap.state[page] == WATCHED || swap.state[page] == OUT)
 			restore(page);
 	RtlLeaveCriticalSection(&swap.lock);
+}
+
+void xsdk_swap_hold(const void *at, uint32_t bytes)
+{
+	uint32_t page, end;
+	if (!page_span(at, bytes, &page, &end))
+		return;
+	RtlEnterCriticalSection(&swap.lock);
+	for (; page < end; page++) {
+		if (swap.state[page] == WATCHED || swap.state[page] == OUT)
+			restore(page);
+		if (swap.held[page] < UINT8_MAX)
+			swap.held[page]++;
+	}
+	RtlLeaveCriticalSection(&swap.lock);
+}
+
+void xsdk_swap_let_go(const void *at, uint32_t bytes)
+{
+	uint32_t page, end;
+	if (!page_span(at, bytes, &page, &end))
+		return;
+	RtlEnterCriticalSection(&swap.lock);
+	for (; page < end; page++)
+		if (swap.held[page] && swap.held[page] < UINT8_MAX)
+			swap.held[page]--;
+	RtlLeaveCriticalSection(&swap.lock);
+}
+
+void xsdk_swap_reserve(uint32_t bytes)
+{
+	__atomic_store_n(&swap.reserve, bytes, __ATOMIC_RELEASE);
 }
 
 void xsdk_swap_stats(XsdkSwapStats *stats)

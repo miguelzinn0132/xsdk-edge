@@ -54,6 +54,16 @@ void xsdk_swap_watch(uint32_t pages);
 // left alone.
 void xsdk_swap_in(const void *at, uint32_t bytes);
 
+// Brings back the pages under at to at + bytes and keeps them in, for the kernel to read or write there, until
+// xsdk_swap_let_go with the same span: brought back only, another thread could send one out again while the kernel
+// still moves data to or from it, and the kernel's DMA doesn't fault. Holds nest.
+void xsdk_swap_hold(const void *at, uint32_t bytes);
+void xsdk_swap_let_go(const void *at, uint32_t bytes);
+
+// Keeps at least so many bytes of the console's memory free as pages come back, sending others out first: at none the
+// console's file system crawled, a page taking 150 ms to come back where it took 20. 0, the default, keeps none.
+void xsdk_swap_reserve(uint32_t bytes);
+
 void xsdk_swap_stats(XsdkSwapStats *stats);
 
 #ifdef __cplusplus
