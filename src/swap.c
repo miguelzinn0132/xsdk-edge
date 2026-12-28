@@ -432,11 +432,26 @@ void xsdk_swap_committed(void *at, uint32_t bytes)
 	uint32_t page, end;
 	if (!page_span(at, bytes, &page, &end))
 		return;
+	uint32_t lost = 0, first_lost = 0;
 	RtlEnterCriticalSection(&swap.lock);
-	for (; page < end; page++)
+	for (; page < end; page++) {
 		if (swap.state[page] == NONE)
 			set_state(page, RESIDENT);
+		// Committed while it was out: the kernel made a new page of zeros, and what was in the file is the title's
+		// no longer. Its slot is let go, and the page is resident as it is now. The title should have held it first
+		// (xsdk_swap_hold).
+		else if (swap.state[page] == OUT) {
+			if (!lost++)
+				first_lost = page;
+			swap.free_slots[swap.free_count++] = swap.slot[page];
+			swap.slot[page] = NO_SLOT;
+			set_state(page, RESIDENT);
+		}
+	}
 	RtlLeaveCriticalSection(&swap.lock);
+	if (lost)
+		xsdk_log_write("swap: %u pages from page %u were committed while out, and lost what was in them",
+			(unsigned)lost, (unsigned)first_lost);
 }
 
 void xsdk_swap_decommitted(void *at, uint32_t bytes)

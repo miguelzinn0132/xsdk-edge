@@ -39,7 +39,8 @@ bool xsdk_swap_open(const char *path, void *base, uint32_t bytes);
 void xsdk_swap_close(void);
 
 // The title committed these pages (NtAllocateVirtualMemory with MEM_COMMIT), or decommitted them: the swap leaves
-// alone what isn't committed. Whole pages only.
+// alone what isn't committed. Whole pages only. Committing a page that's out makes a new page of zeros, and what was
+// in the file is lost: hold the span (xsdk_swap_hold) before committing over pages that may be in use.
 void xsdk_swap_committed(void *at, uint32_t bytes);
 void xsdk_swap_decommitted(void *at, uint32_t bytes);
 
