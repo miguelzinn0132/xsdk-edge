@@ -100,6 +100,29 @@ void xsdk_swap_stats(XsdkSwapStats *stats);
 // The stats' out, and written plus read, without the lock a fault holds while it reads the file: for showing that the
 // swap is busy while it is (any thread; the numbers may be a moment old).
 void xsdk_swap_progress(uint32_t *out, uint32_t *moved);
+// Whether address is in the swap's block, whose faults its handler takes: for another fault handler to leave them be.
+bool xsdk_swap_covers(const void *address);
+
+// The easy way: a block of memory that grows as the title uses it, its least used pages going to a swap file when the
+// console runs short, and back when they're touched. For a title's own heap over it, a WebAssembly memory, or any
+// arena it fills from the start (flashpoint-xenon's game memory is one).
+//
+//	uint8_t *memory = xsdk_swap_area_open("game:\\swap.bin", 512u << 20);
+//	...
+//	if (!xsdk_swap_area_grow(used + more))  // committed from the start up to used + more bytes
+//		out_of_memory();
+//
+// Reserves so many bytes (a multiple of 1 MB) of 64 KB pages, opens path as the swap file and keeps the console's
+// memory as the swap was measured to need: 24 MB left as pages come back, and 40 MB free ahead of need by its writer
+// thread. Returns the block's start, or NULL with nothing reserved (the file couldn't be made, or no room).
+void *xsdk_swap_area_open(const char *path, uint32_t bytes);
+// Commits the block up to so many bytes from its start, in 1 MB steps, sending pages out first when the console would
+// be left with less than 24 MB: whether it could.
+bool xsdk_swap_area_grow(uint32_t bytes);
+// The bytes committed from the start.
+uint32_t xsdk_swap_area_committed(void);
+// The swap closed, every page back first, and the block freed.
+void xsdk_swap_area_close(void);
 
 #ifdef __cplusplus
 }

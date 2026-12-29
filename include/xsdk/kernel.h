@@ -134,6 +134,28 @@ typedef struct {
 	INPUT_GAMEPAD gamepad;
 } INPUT_STATE;
 
+// A key from a USB keyboard (or a chatpad, or a controller's button as a VK_PAD key), as XamInputGetKeystroke gives
+// it: the Windows virtual key, the character it types (0 for none), INPUT_KEYSTROKE's flags, the user it's bound to
+// and the key's USB HID usage (tests/probe_keystroke.c, on the console).
+typedef struct {
+	uint16_t virtual_key;
+	uint16_t unicode;
+	uint16_t flags;
+	uint8_t user_index;
+	uint8_t hid_code;
+} INPUT_KEYSTROKE;
+
+enum {
+	// XamInputGetKeystroke's flags: from a keyboard only, or any device.
+	INPUT_FLAG_KEYBOARD = 0x02,
+	INPUT_FLAG_ANY_DEVICE = 0xFF,
+	INPUT_USER_ANY = 0xFF,
+	// INPUT_KEYSTROKE's flags.
+	INPUT_KEYSTROKE_KEY_DOWN = 0x0001,
+	INPUT_KEYSTROKE_KEY_UP = 0x0002,
+	INPUT_KEYSTROKE_REPEAT = 0x0004,
+};
+
 // xenia:src/xenia/hid/input.h:74-77
 typedef struct {
 	uint16_t left_motor_speed;
@@ -854,6 +876,9 @@ uint32_t XamEnumerate(HANDLE enumerator, uint32_t flags, void *buffer, uint32_t 
 uint32_t XamGetLocaleEx(uint32_t max_country, uint32_t max_locale);
 uint32_t XamGetOverlappedResult(XAM_OVERLAPPED *overlapped, uint32_t *length, uint32_t wait);
 uint32_t XamInputGetState(uint32_t user_index, uint32_t flags, INPUT_STATE *state);
+// The next key from the queue: ERROR_SUCCESS, ERROR_EMPTY (0x10D2) when there's none, or ERROR_DEVICE_NOT_CONNECTED
+// (0x48F) with no keyboard for INPUT_FLAG_KEYBOARD. A USB keyboard is bound to the user of the first controller.
+uint32_t XamInputGetKeystroke(uint32_t user_index, uint32_t flags, INPUT_KEYSTROKE *keystroke);
 uint32_t XamInputSetState(uint32_t user_index, uint32_t flags, const INPUT_VIBRATION *vibration);
 uint32_t XamIsUIActive(void);
 // The launch data the title was started with, up to size bytes; ERROR_NOT_FOUND for none

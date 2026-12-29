@@ -19,6 +19,29 @@ catching faults, paused after its probe, and 42, whose render target formats cam
 instead. [docs/PARITY.md](docs/PARITY.md) maps what a title gets today and what's missing, docs/HARDWARE.md records
 each fact the console settled, and TODO.md what's still open.
 
+## What xsdk-edge adds
+
+xsdk-edge is a fork of [xsdk](https://github.com/xenosworks/xsdk), made for
+[flashpoint-xenon](https://github.com/miguelzinn0132/flashpoint-xenon). Everything above and below is xsdk's; this is what
+the fork adds over it. docs/GUIDE.md, "Keyboard, mouse and swap", shows how a title uses each:
+
+- **A swap file** (`swap.h`): a block of 64 KB pages whose least used pages go to a file on the drive when the console
+  runs short, and come back when the title touches them, without the title knowing. Pages are packed (`swap_lz.c`) and
+  written in batches of up to 16 from a thread that keeps memory free ahead of need, so faults mostly only read; pages
+  of zeros and pages unchanged since they came back aren't written again. `xsdk_swap_hold` keeps pages in while the
+  kernel reads or writes them, and `xsdk_swap_reserve` keeps memory free for the file system. The easy way,
+  `xsdk_swap_area_open` and `xsdk_swap_area_grow`, gives a title memory that grows and spills to the file by itself.
+- **A USB keyboard** (`keyboard.h`): each key down, repeating and up, with the character it types, through XAM's key
+  queue (`XamInputGetKeystroke`, now in `kernel.h`).
+- **A USB mouse** (`mouse.h`): movement, buttons and the wheel, through hooks on the kernel's HID driver while the title
+  runs, on kernel 2.0.17559 only. The hooks come out and the mouse is left quiet when the title ends, by exit, Xbox
+  Home or a crash.
+- **Drawing over a stuck frame** (`xsdk_present_draw_over_shown` in `present.h`): pixels from the CPU over the frame on
+  screen, for a title to say something while it's busy and shows nothing new (flashpoint-xenon's swap warning).
+- **The log flushed on request** (`xsdk_log_flush`), so the power button doesn't lose its last lines.
+- **The front buffer's size told to the kernel,** so the dashboard's screenshots (Aurora's, for one) come out the
+  right size.
+
 ## What's in it
 
 - **Titles:** `tools/elf2xex.py` packs an ELF into a XEX2 the retail loader accepts, with imports by ordinal, its pages

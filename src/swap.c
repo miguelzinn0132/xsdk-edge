@@ -1110,3 +1110,9 @@ void xsdk_swap_stats(XsdkSwapStats *stats)
 	*stats = swap.stats;
 	RtlLeaveCriticalSection(&swap.lock);
 }
+
+bool xsdk_swap_covers(const void *address)
+{
+	const uint8_t *at = address;
+	return swap.open && at >= swap.base && at < swap.base + (size_t)swap.pages * PAGE;
+}

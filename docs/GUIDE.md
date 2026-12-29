@@ -524,6 +524,80 @@ console").
   audio thread may hasn't been checked; `audio.c`'s callback hands over frames its feeder filled.
 - **SDL3** has both, as gamepads and audio streams, through SDL-xenon (docs/PARITY.md, "Libraries ported to xsdk").
 
+## Keyboard, mouse and swap
+
+[include/xsdk/keyboard.h](../include/xsdk/keyboard.h), [include/xsdk/mouse.h](../include/xsdk/mouse.h),
+[include/xsdk/swap.h](../include/xsdk/swap.h); [tests/probe_keystroke.c](../tests/probe_keystroke.c) and
+[tests/probe_mouse.c](../tests/probe_mouse.c) proved the first two on the console. These are xsdk-edge's.
+
+**A USB keyboard**, plugged in at any time. Call it each frame until it says there's nothing more:
+
+```c
+#include "xsdk/keyboard.h"
+
+XsdkKey key;
+while (xsdk_keyboard_next(&key)) {
+	if (key.down && key.key == XSDK_KEY_ESCAPE)
+		open_menu();
+	else if (key.down && key.character >= ' ')
+		type(key.character);
+}
+```
+
+- `key.key` is the Windows virtual key (`XSDK_KEY_*`, and `'A'` to `'Z'`, `'0'` to `'9'`), `key.character` what it
+  types with Shift and the layout in it, 0 for none. A key held repeats as down with `repeat` set, then comes up once.
+- Without a keyboard it asks XAM only every second, so calling it each frame costs nothing.
+
+**A USB mouse**, on kernel 2.0.17559 only. Open it once at the start, then take its movement each frame:
+
+```c
+#include "xsdk/mouse.h"
+
+if (!xsdk_mouse_open())
+	xsdk_log_write("no mouse on this console");
+...
+XsdkMouseState m;
+xsdk_mouse_take(&m);
+x += m.dx, y += m.dy;  // the mouse's counts, right and down positive
+if (m.buttons & XSDK_MOUSE_LEFT)
+	click(x, y);
+scroll(m.wheel);       // notches, away from the player positive
+```
+
+- **Plug it in after `xsdk_mouse_open`.** A mouse plugged in before was given to the kernel already, which ignores it:
+  it's seen once plugged in again. `m.mice` says how many are plugged in.
+- Movement is the mouse's own counts, summed since the last call: scale it, and add acceleration if the title wants
+  it (flashpoint-xenon's player/src/cursor.rs has a curve with a sensitivity and a raw setting).
+- **The hooks come out by themselves** at exit, Xbox Home and a fault outside the swap's block, which then ends the
+  title. A title with its own `xsdk_on_terminate` routine calls `xsdk_mouse_close` from it.
+- Boot mice only (HID class 3, protocol 2), as nearly every mouse is; both the 8-bit boot report and the 16-bit one of
+  Logitech's gaming mice are read.
+
+**A swap file**, for a title that needs more memory than the console has. The easy way gives it a block that grows:
+
+```c
+#include "xsdk/swap.h"
+
+// 512 MB of room, beside the .xex; NULL if the file can't be made.
+uint8_t *memory = xsdk_swap_area_open("game:\\swap.bin", 512u << 20);
+...
+// Before using bytes up to `end` from the start:
+if (!xsdk_swap_area_grow(end))
+	out_of_memory();
+```
+
+- Use the block as one arena from its start: a heap of the title's own over it, or a WebAssembly memory. The swap
+  sends its least used pages to the file when the console has less than 24 MB left, and brings each back when it's
+  touched, so the title only sees a pause.
+- **The kernel doesn't fault:** before handing it a buffer in the block, for `NtReadFile`, a socket or the GPU, bring
+  the pages back and keep them in with `xsdk_swap_hold(at, bytes)`, and `xsdk_swap_let_go` after.
+- **Pauses:** a page coming back reads the drive, and a game that suddenly needs much more can stop for seconds while
+  pages go out. `xsdk_swap_progress` says how much is out and moving, for a warning;
+  `xsdk_present_draw_over_shown` draws one over the frame on screen while the title is stuck.
+- For a block the title manages itself, the calls under it are `xsdk_swap_open`, `xsdk_swap_committed`,
+  `xsdk_swap_out`, `xsdk_swap_watch`, `xsdk_swap_reserve` and `xsdk_swap_keep_free`; flashpoint-xenon's
+  host/platform_xenon.c uses them that way.
+
 ## Audio
 
 [samples/sound](../samples/sound/main.c), [tests/test_audio.c](../tests/test_audio.c)
