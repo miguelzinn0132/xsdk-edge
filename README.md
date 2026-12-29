@@ -2,7 +2,7 @@
   <img src="assets/xsdk.png" alt="xsdk" width="640">
 </div>
 
-# xsdk
+# xsdk-edge
 
 A from-scratch homebrew SDK for the Xbox 360. It builds `.xex` titles that run on the retail kernel and dashboard of
 an RGH console, and its GPU layer drives Xenos directly, writing the command processor's packets itself. Everything
