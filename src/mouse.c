@@ -45,6 +45,7 @@ enum {
 	POOL_TAG = 0x4D6F7573, // 'Mous'
 	CODE_ACCESS_VIOLATION = 0xC0000005,
 	CONTINUE_SEARCH = 0,
+	CONTINUE_EXECUTION = -1,
 	ENDPOINT_INTERRUPT = 3,
 	DIRECTION_IN = 1,
 	MICE = 4,
@@ -349,18 +350,67 @@ static void close_raw(void)
 	}
 }
 
-// A fault outside the swap's block: the hooks out and the mice quiet, then the title ended, as passing the fault on
-// could leave the title stopped with the hooks in (tests/probe_mouse.c).
+static bool (*fault_hook)(const XsdkFault *fault);
+static volatile int faulting;
+
+void xsdk_mouse_on_fault(bool (*hook)(const XsdkFault *fault))
+{
+	fault_hook = hook;
+}
+
+// The fault as the kernel gave it (docs/HARDWARE.md, "How the kernel hands a title its faults"): the record's code,
+// instruction and parameters; the context's LR at 0x0C and r1's low word at 0x18 + 8 + 4; and the stack's back chain
+// from r1, each caller's return address 4 bytes into the frame above.
+static void describe(const uint32_t *record, const uint8_t *context, XsdkFault *fault)
+{
+	fault->code = record[0], fault->pc = record[3];
+	if (record[0] == CODE_ACCESS_VIOLATION && record[4] >= 2)
+		fault->write = record[5] != 0, fault->address = record[6];
+	if (!context)
+		return;
+	fault->lr = *(const uint32_t *)(context + 0x0C);
+	uint32_t frame = *(const uint32_t *)(context + 0x18 + 8 + 4);
+	for (int n = 0; n < 12; n++) {
+		if (frame < 0x40000000 || frame >= 0xC0000000 || frame % 8 != 0)
+			break;
+		const uint32_t above = *(const uint32_t *)(uintptr_t)frame;
+		if (above <= frame || above - frame > (1u << 20) || above % 8 != 0)
+			break;
+		fault->callers[n] = *(const uint32_t *)(uintptr_t)(above + 4);
+		frame = above;
+	}
+}
+
+// A fault outside the swap's block: the hooks out and the mice quiet, the title's hook told, then the title ended, as
+// passing the fault on could leave the title stopped with the hooks in (tests/probe_mouse.c).
 static int32_t fault_handler(uint32_t pointers, uint32_t second, uint32_t third, uint32_t fourth)
 {
 	(void)second, (void)third, (void)fourth;
 	const uint32_t *record = pointers ? (const uint32_t *)((const uint32_t *)pointers)[0] : NULL;
+	// The swap's pages, through its handler, as the console calls only the handler set last (xsdk/swap.h): one it
+	// can't bring back is a fault as any other.
 	if (record && record[0] == CODE_ACCESS_VIOLATION && record[4] >= 2 &&
-		xsdk_swap_covers((const void *)(uintptr_t)record[6]))
-		return CONTINUE_SEARCH;
+		xsdk_swap_covers((const void *)(uintptr_t)record[6]) &&
+		xsdk_swap_fault((const void *)(uintptr_t)pointers) == CONTINUE_EXECUTION)
+		return CONTINUE_EXECUTION;
 	close_raw();
+	// Only the first fault is told: one in the hook, or on another thread meanwhile, goes straight to the end.
+	const int64_t tenth = -1000 * 1000; // 100 ms, in 100 ns units, relative
+	if (record && fault_hook && !__atomic_exchange_n(&faulting, 1, __ATOMIC_ACQ_REL)) {
+		XsdkFault fault = { 0 };
+		describe(record, (const uint8_t *)(uintptr_t)((const uint32_t *)pointers)[1], &fault);
+		// XamLoaderTerminateTitle from here left the console on a black screen, the title's threads gone, until it was
+		// turned off (a test fault on flashpoint-xenon's game thread, 2026-12-29), where its exit got to the
+		// dashboard: the title's own exit first.
+		if (fault_hook(&fault))
+			for (int n = 0; n < 100; n++)
+				KeDelayExecutionThread(1, false, &tenth);
+	}
 	XamLoaderTerminateTitle();
-	return CONTINUE_SEARCH;
+	// Never back to the kernel: passed on, the fault went to the swap's handler and on to the debug monitor while the
+	// title was ending. The title ends around this thread.
+	for (;;)
+		KeDelayExecutionThread(1, false, &tenth);
 }
 
 static void *export_of(HANDLE module, uint32_t ordinal)

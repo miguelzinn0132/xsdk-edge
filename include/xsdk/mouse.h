@@ -41,6 +41,20 @@ void xsdk_mouse_take(XsdkMouseState *state);
 // The hooks out and the mice left quiet. Raw stores only: safe from a terminate routine or a fault handler.
 void xsdk_mouse_close(void);
 
+// A fault the mouse's handler ends the title for: the kernel's code (0xC0000005 a bad access), the faulting
+// instruction, LR, the address accessed and whether it was a write (for a bad access), and the return addresses up
+// the faulting thread's stack, 0 past the last found.
+typedef struct {
+	uint32_t code, pc, lr, address;
+	bool write;
+	uint32_t callers[12];
+} XsdkFault;
+// Called on the faulting thread, the mice already quiet, before the title ends: for a crash report. It may write a
+// file and log. Returning true says the title ends itself, as by exit from another thread: the faulting thread then
+// waits for it, and ends the title through XamLoaderTerminateTitle only after 10 s. Returning false, it's ended so at
+// once. NULL for none.
+void xsdk_mouse_on_fault(bool (*hook)(const XsdkFault *fault));
+
 #ifdef __cplusplus
 }
 #endif

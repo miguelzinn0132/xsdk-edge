@@ -102,6 +102,11 @@ void xsdk_swap_stats(XsdkSwapStats *stats);
 void xsdk_swap_progress(uint32_t *out, uint32_t *moved);
 // Whether address is in the swap's block, whose faults its handler takes: for another fault handler to leave them be.
 bool xsdk_swap_covers(const void *address);
+// The swap's fault handler, for another set after it to call with the kernel's r3 (the record and context's
+// pointers): -1 where it restored the page and the instruction runs again, 0 where the fault isn't its or the page
+// couldn't come back. The console keeps the last handler set, not each: once xsdk's mouse set its own, the swap's never
+// ran, and a watched page touched ended Super Smash Flash 2 without a word (flashpoint-xenon, 2026-12-29).
+int32_t xsdk_swap_fault(const void *pointers);
 
 // The easy way: a block of memory that grows as the title uses it, its least used pages going to a swap file when the
 // console runs short, and back when they're touched. For a title's own heap over it, a WebAssembly memory, or any

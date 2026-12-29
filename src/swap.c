@@ -762,6 +762,11 @@ static int32_t handler(uint32_t pointers, uint32_t second, uint32_t third, uint3
 	return restored ? CONTINUE_EXECUTION : CONTINUE_SEARCH;
 }
 
+int32_t xsdk_swap_fault(const void *pointers)
+{
+	return handler((uint32_t)(uintptr_t)pointers, 0, 0, 0);
+}
+
 static void *kernel_export(uint32_t ordinal)
 {
 	HANDLE kernel = 0;
