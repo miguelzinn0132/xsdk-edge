@@ -218,6 +218,16 @@ void xsdk_log_write_bytes(const char *bytes, size_t length_bytes)
 	RtlLeaveCriticalSection(&log_lock);
 }
 
+void xsdk_log_flush(void)
+{
+	RtlEnterCriticalSection(&log_lock);
+	if (log_file) {
+		IO_STATUS_BLOCK io_status;
+		(void)NtFlushBuffersFile(log_file, &io_status);
+	}
+	RtlLeaveCriticalSection(&log_lock);
+}
+
 void xsdk_log_close(void)
 {
 	RtlEnterCriticalSection(&log_lock);

@@ -30,6 +30,24 @@ typedef struct {
 	uint32_t soft_faults;
 	// Times a read or write of the file failed; a page that can't come back ends the title.
 	uint32_t errors;
+	// Where the time goes, in microseconds all told, for choosing how to make it faster: faults on out pages and the
+	// time they took, waiting for the lock included, and that wait alone; the file's writes and reads; commits,
+	// decommits and protection changes.
+	uint32_t hard_faults;
+	uint64_t fault_us, lock_wait_us;
+	uint64_t write_us, read_us, commit_us, decommit_us, protect_us;
+	// Pages sent out that were all zeros (they'd need no write), that were the same as when they last came back (their
+	// copy in the file was still good), and faults on a page sent out within 16 of the last faulted one (a batch read
+	// back would have brought it).
+	uint32_t zero_out, unchanged_out, near_faults;
+	// Writes made (each of up to 16 pages packed, at most 128 KB), pages the writer thread sent out ahead of need
+	// (xsdk_swap_keep_free), and pages a fault brought back with its own, from the same write.
+	uint32_t batches, kept_ahead, read_ahead;
+	// Packing: bytes of pages packed and what they packed to, the bytes reads took from the file, the time packing
+	// and unpacking took, and pages touched while the writer thread was sending them, so kept in.
+	uint64_t packed_in, packed_out, read_bytes;
+	uint64_t pack_us, unpack_us;
+	uint32_t given_back;
 } XsdkSwapStats;
 
 // Opens path as the swap file, emptied, for the block at base of so many bytes, both multiples of
@@ -45,7 +63,8 @@ void xsdk_swap_committed(void *at, uint32_t bytes);
 void xsdk_swap_decommitted(void *at, uint32_t bytes);
 
 // Writes pages out until so many bytes are given back to the console, the least used first; returns the bytes given
-// back. Pages not touched since xsdk_swap_watch go first, then any.
+// back. Pages go as a clock's hand finds them: one watched as the hand last passed and not touched since, with resident
+// ones it passes watched for next time (and pages not touched since xsdk_swap_watch go as well).
 uint32_t xsdk_swap_out(uint32_t bytes);
 // Watches up to so many resident pages for use, cheaply: the next touch of each lifts the watch. Called now and then,
 // as a frame starts, it tells xsdk_swap_out which pages the title doesn't use.
@@ -61,11 +80,26 @@ void xsdk_swap_in(const void *at, uint32_t bytes);
 void xsdk_swap_hold(const void *at, uint32_t bytes);
 void xsdk_swap_let_go(const void *at, uint32_t bytes);
 
+// Brings back up to so many bytes of pages from the file, as long as there's room for each beside the reserve, so that
+// none is sent out for it; the bytes still out. For a title that's about to read all its memory (a collector), so that
+// it doesn't bring each page back by a fault while sending another out.
+uint32_t xsdk_swap_bring_back(uint32_t bytes);
+
+// Each line the swap logs also goes to hook, from whatever thread says it, a fault handler's too: for a title's own
+// record of what happened, such as a crash report. NULL for none.
+void xsdk_swap_on_line(void (*hook)(const char *line));
+
 // Keeps at least so many bytes of the console's memory free as pages come back, sending others out first: at none the
 // console's file system crawled, a page taking 150 ms to come back where it took 20. 0, the default, keeps none.
 void xsdk_swap_reserve(uint32_t bytes);
+// Starts a thread that keeps so many bytes of the console's memory free by sending pages out ahead of need, so that
+// faults only read and the title's threads don't wait on the drive's writes. 0 stops it sending.
+void xsdk_swap_keep_free(uint32_t bytes);
 
 void xsdk_swap_stats(XsdkSwapStats *stats);
+// The stats' out, and written plus read, without the lock a fault holds while it reads the file: for showing that the
+// swap is busy while it is (any thread; the numbers may be a moment old).
+void xsdk_swap_progress(uint32_t *out, uint32_t *moved);
 
 #ifdef __cplusplus
 }

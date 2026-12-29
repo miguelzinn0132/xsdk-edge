@@ -22,6 +22,9 @@ void xsdk_log_write_bytes(const char *bytes, size_t length_bytes);
 // the network, milestone 53").
 bool xsdk_log_set_dbgprint(bool on);
 void xsdk_log_close(void);
+// Has the file system write what's been logged to the drive now: the console keeps file writes in memory for a while,
+// and a title turned off with the power button loses the last of them.
+void xsdk_log_flush(void);
 
 #ifdef __cplusplus
 }
